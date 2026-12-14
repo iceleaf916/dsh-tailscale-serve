@@ -9,13 +9,14 @@
  *           --HTTP--> 127.0.0.1:<dsh port> (ctx.webServer)
  *
  * The bridge makes the request look like a loopback request to DSH (Host and
- * Origin rewritten, a loopback-audience session cookie minted through
- * `connection.authenticatedUrl`), so the DSH Host/Origin fence and cookie
+ * Origin rewritten, a loopback-audience session cookie minted through the
+ * tokenized entry URL announced on `webserver/entry-url`), so the DSH
+ * Host/Origin fence and cookie
  * checks pass without adding tokens or passwords to the URL.
  *
  * The same plugin ships a Settings page (client.js) that renders a read-only
  * status view; the host half serves its snapshot at
- * `GET /api/tailscale-serve/status` behind `connection.requestRejection`, so
+ * `GET /api/tailscale-serve/status` behind `connection.admit`, so
  * the page needs no extra credentials and the route cannot be driven from a
  * foreign origin.
  *
@@ -34,7 +35,7 @@ import { findServeConflict, publicOriginFor, readServeStatus, readTailscaleState
 import { startServe } from './lib/serve.js'
 
 export const name = 'dsh-tailscale-serve'
-export const inject = ['webServer', 'connection']
+export const inject = ['webServer', 'connection', 'connection.authentication']
 
 const DEFAULTS = Object.freeze({
   httpsPort: 443,
@@ -76,7 +77,20 @@ export function apply(ctx, config) {
   const options = normalizeConfig(config)
   const logger = ctx.logger ?? console
   const origin = ctx.webServer.getOrigin()
-  const minter = createMinter({ connection: ctx.connection, origin, logger })
+
+  // DSH 0.3 no longer exposes connection.authenticatedUrl(). The Host still
+  // announces the launch-token URL through the entry-url event after plugins
+  // settle, so capture it here and keep the loopback authority from `origin`.
+  let announcedEntryUrl = ''
+  const authConnection = {
+    authenticatedUrl(baseUrl) {
+      if (announcedEntryUrl === '') return baseUrl
+      const target = new URL(baseUrl)
+      target.search = new URL(announcedEntryUrl).search
+      return target.href
+    },
+  }
+  const minter = createMinter({ connection: authConnection, origin, logger })
   const status = createStatusReport({ version: VERSION, config: options, origin })
 
   let proxy
@@ -94,6 +108,24 @@ export function apply(ctx, config) {
       timer = undefined
     }
   }
+
+  ctx.on(
+    'webserver/entry-url',
+    (_baseUrl, entries) => {
+      if (!Array.isArray(entries)) return
+      // Later listeners fill this array synchronously, so read it after dispatch.
+      queueMicrotask(() => {
+        const entry = entries.find((item) => typeof item?.url === 'string')
+        if (entry === undefined) return
+        announcedEntryUrl = entry.url
+        if (serve === undefined && !disposed) {
+          stopTimer()
+          void boot()
+        }
+      })
+    },
+    { global: true },
+  )
 
   const scheduleRetry = () => {
     if (disposed || timer !== undefined) return
@@ -141,17 +173,27 @@ export function apply(ctx, config) {
           res.end()
           return
         }
-        let rejection
+        let admission
         try {
-          rejection = ctx.connection.requestRejection({ headers: req.headers })
+          admission = ctx.connection.admit({
+            headers: req.headers,
+            method: req.method,
+            url: req.url,
+            socket: req.socket,
+          })
         } catch (error) {
           logger.warn(`tailscale-serve: status route rejected a request: ${messageOf(error)}`)
           sendJson(res, 500, { error: 'status unavailable' })
           return
         }
-        if (rejection !== undefined) {
-          sendJson(res, rejection, {
-            error: rejection === 403 ? 'request not allowed from this origin' : 'dsh authentication required',
+        if ('rejection' in admission) {
+          sendJson(res, admission.rejection, {
+            error:
+              admission.rejection === 403
+                ? 'request not allowed from this origin'
+                : admission.rejection === 503
+                  ? 'dsh authentication unavailable'
+                  : 'dsh authentication required',
           })
           return
         }

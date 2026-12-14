@@ -16,8 +16,8 @@ browser ──HTTPS──▶ tailscaled（终止 TLS，仅 tailnet 可达）
 
 DSH 的 API/WebSocket 校验 Host/Origin 并绑定 `dsh-auth-*` 会话 cookie。
 `tailscale serve` 会改掉 Host，所以插件在本机临时端口起一个桥：把 Host/Origin
-改写回 loopback 地址，并通过 DSH 公开的 `connection.authenticatedUrl()`
-（进程启动令牌）换取一个 loopback 权限的会话 cookie 后重放。桥只监听
+改写回 loopback 地址，并通过 DSH 的 `webserver/entry-url` 事件取得带启动令牌的
+入口 URL，再用它换取一个 loopback 权限的会话 cookie 后重放。桥只监听
 `127.0.0.1`，因此除 Tailscale 之外没有额外攻击面。
 
 ## 对 tailscale 的改动范围（有意保持最小）
@@ -58,7 +58,7 @@ serve 映射（HTTPS 端口与 pid）、运行时长、最近一次错误与下�
 当前配置，并可点「立即刷新」手动拉取（页面本身每 3 秒轮询一次）。
 
 页面数据来自宿主半区注册的只读 JSON 路由
-`GET /api/tailscale-serve/status`，经 DSH 正常的鉴权（`connection.requestRejection`），
+`GET /api/tailscale-serve/status`，经 DSH 正常的鉴权（`connection.admit`），
 所以它在本机和 tailnet 公网地址下都能用，且不暴露给未登录请求。
 
 > 首次安装（或升级到带设置页的版本）后，需要**重启一次 DSH 客户端**才会出现该设置页。

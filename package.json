@@ -1,6 +1,6 @@
 {
   "name": "dsh-tailscale-serve",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Publish this DSH Web GUI over HTTPS on your tailnet with `tailscale serve` — no extra token, no password, reachable only through Tailscale.",
   "type": "module",
   "main": "index.js",
