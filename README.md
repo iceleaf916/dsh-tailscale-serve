@@ -51,17 +51,22 @@ git clone https://github.com/iceleaf916/dsh-tailscale-serve.git
 在本仓库目录用 dsh 的插件安装器安装（`plugin_manager`，target 为本目录绝对路径），
 或在插件市场里以本地目录安装。卸载/停用插件后，前台 serve 子进程被终止，映射随之消失。
 
-## 设置页（状态信息）
+## 设置 → Tailscale Serve
 
-插件带一个只读的设置页：**设置 → Tailscale Serve**。它显示当前发布状态
-（运行中 / 启动中 / 需要处理 / 已停止）、公网地址、本地 DSH 地址、回环桥端口、
-会话 cookie 是否已注入、tailnet 信息（DNS 名称、主机名、Tailscale 版本、地址）、
-serve 映射（HTTPS 端口与 pid）、运行时长、最近一次错误与下次重试时间、插件版本与
-当前配置，并可点「立即刷新」手动拉取（页面本身每 3 秒轮询一次）。
+首次启动默认开启 HTTPS 映射，端口为 **443**。在本机或 tailnet 中打开设置页即可管理。
 
-页面数据来自宿主半区注册的只读 JSON 路由
-`GET /api/tailscale-serve/status`，经 DSH 正常的鉴权（`connection.admit`），
-所以它在本机和 tailnet 公网地址下都能用，且不暴露给未登录请求。
+- **关闭**会撤销本插件的映射、关闭回环桥并取消重试。Tailscale 和本机 DSH 继续运行。
+  如果你正在远程访问，关闭后需从本机 DSH 重新开启。
+- **开启**会使用当前端口启动映射。**重启**会先停止现有映射再启动，远程连接会短暂中断。
+- **HTTPS 端口**可填 1 到 65535 的整数。运行中点击「保存端口」会检查目标端口是否已有 Serve 映射。
+  若存在冲突，原映射保持不变。切换成功后请用新地址访问，例如 `https://host.ts.net:8443/`。
+  关闭时修改端口只保存设置。
+
+开关和手动指定的端口保存在当前 DSH profile 目录的 `dsh-tailscale-serve.json` 中，
+重启 DSH 后仍然有效。设置页保存的端口优先于下方配置文件里的 `httpsPort`。
+
+页面每 3 秒刷新一次，显示访问地址、进程、回环桥、最近错误和重试时间。
+状态查询和控制请求均通过 DSH 的 `connection.admit` 鉴权。
 
 > 首次安装（或升级到带设置页的版本）后，需要**重启一次 DSH 客户端**才会出现该设置页。
 > 原因在 DSH 的客户端模块系统：它按 Loader 条目缓存包清单，进程启动时扫描一次；
@@ -90,7 +95,7 @@ curl --resolve <name>.ts.net:443:<tailscale-ip> https://<name>.ts.net/
 
 ## 访问控制
 
-- 只有 tailnet 内的设备能到达 tailscaled 的 443；插件本身不改 tailnet ACL，
+- 只有 tailnet 内的设备能到达 tailscaled 的 HTTPS 服务端口；插件本身不改 tailnet ACL，
   也不在 DSH 里新增账号或密码。
 - 桥会拒绝携带**外部 Origin** 的 HTTP/WebSocket 请求（403），防止你在浏览网页时
   被第三方页面借用会话调用本机 DSH；不带 `Origin` 的 curl/CLI 请求不受影响。

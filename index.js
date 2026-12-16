@@ -14,20 +14,21 @@
  * Host/Origin fence and cookie
  * checks pass without adding tokens or passwords to the URL.
  *
- * The same plugin ships a Settings page (client.js) that renders a read-only
+ * The same plugin ships a Settings page (client.js) that renders an interactive
  * status view; the host half serves its snapshot at
- * `GET /api/tailscale-serve/status` behind `connection.admit`, so
+ * `GET/POST /api/tailscale-serve/status` behind `connection.admit`, so
  * the page needs no extra credentials and the route cannot be driven from a
  * foreign origin.
  *
  * Scope of mutations, by design:
- *  - exactly one foreground `tailscale serve --https=443` child, started only
+ *  - exactly one foreground `tailscale serve --https=<port>` child, started only
  *    after confirming the authority has no existing handler, and stopped
  *    (which removes its config) when the plugin unloads;
  *  - no `tailscale set`, `up`, `down`, `cert`, `serve --bg`, `serve reset`,
  *    or `serve clear`, no sudo, no edits to tailscale preferences.
  */
 import { readFileSync } from 'node:fs'
+import { preferences, validPort } from './lib/preferences.js'
 import { createMinter } from './lib/auth.js'
 import { createProxy } from './lib/proxy.js'
 import { createStatusReport } from './lib/status.js'
@@ -35,7 +36,7 @@ import { findServeConflict, publicOriginFor, readServeStatus, readTailscaleState
 import { startServe } from './lib/serve.js'
 
 export const name = 'dsh-tailscale-serve'
-export const inject = ['webServer', 'connection', 'connection.authentication']
+export const inject = ['webServer', 'connection', 'connection.authentication', 'profileContext']
 
 const DEFAULTS = Object.freeze({
   httpsPort: 443,
@@ -43,7 +44,7 @@ const DEFAULTS = Object.freeze({
   retryMs: 20000,
 })
 
-/** Wire path the Settings page reads; exact match, JSON only, GET/HEAD. */
+/** GET/HEAD return status. POST accepts a single action in a custom header. */
 const STATUS_PATH = '/api/tailscale-serve/status'
 
 const VERSION = (() => {
@@ -61,7 +62,7 @@ const messageOf = (error) => (error instanceof Error ? error.message : String(er
 function normalizeConfig(config) {
   const raw = config !== null && typeof config === 'object' ? config : {}
   const httpsPort =
-    Number.isInteger(raw.httpsPort) && raw.httpsPort > 0 && raw.httpsPort <= 65535 ? raw.httpsPort : DEFAULTS.httpsPort
+    validPort(raw.httpsPort) ? raw.httpsPort : DEFAULTS.httpsPort
   const tailscaleBin =
     typeof raw.tailscaleBin === 'string' && raw.tailscaleBin.trim() !== ''
       ? raw.tailscaleBin.trim()
@@ -84,28 +85,43 @@ export function apply(ctx, config) {
   let announcedEntryUrl = ''
   const authConnection = {
     authenticatedUrl(baseUrl) {
+      // A profile reload can install this plugin after the one-time announcement.
+      if (announcedEntryUrl === '' && ctx.emit) {
+        const entries = []
+        ctx.emit(ctx.webServer, 'webserver/entry-url', baseUrl, entries)
+        announcedEntryUrl = entries.find((item) => typeof item?.url === 'string')?.url ?? ''
+      }
       if (announcedEntryUrl === '') return baseUrl
       const target = new URL(baseUrl)
       target.search = new URL(announcedEntryUrl).search
       return target.href
     },
   }
-  const minter = createMinter({ connection: authConnection, origin, logger })
+  const store = preferences(ctx.profileContext.dir)
+  let { enabled, httpsPort } = store.read()
+  if (httpsPort !== undefined) options.httpsPort = httpsPort
   const status = createStatusReport({ version: VERSION, config: options, origin })
-
-  let proxy
-  let serve
-  let serveStartedAt = 0
-  let timer
-  let booting = false
+  let run
   let disposed = false
-  let publicOrigin = ''
-  let lastFailure = ''
+  let changing = false
 
-  const stopTimer = () => {
-    if (timer !== undefined) {
-      clearTimeout(timer)
-      timer = undefined
+  function start() {
+    status.transition('starting')
+    run = startRun({ options: { ...options }, status, authConnection, origin, logger })
+  }
+
+  async function change(action) {
+    const previous = run
+    run = undefined
+    try {
+      await previous?.stop()
+      if (enabled && !disposed) start()
+      else status.stop()
+    } catch (error) {
+      logger.warn(`tailscale-serve: ${action} failed: ${messageOf(error)}`)
+      status.failed(messageOf(error), null)
+    } finally {
+      changing = false
     }
   }
 
@@ -116,35 +132,13 @@ export function apply(ctx, config) {
       // Later listeners fill this array synchronously, so read it after dispatch.
       queueMicrotask(() => {
         const entry = entries.find((item) => typeof item?.url === 'string')
-        if (entry === undefined) return
+        if (entry === undefined || entry.url === announcedEntryUrl) return
         announcedEntryUrl = entry.url
-        if (serve === undefined && !disposed) {
-          stopTimer()
-          void boot()
-        }
+        run?.retry()
       })
     },
     { global: true },
   )
-
-  const scheduleRetry = () => {
-    if (disposed || timer !== undefined) return
-    status.retrying(Date.now() + options.retryMs)
-    timer = setTimeout(() => {
-      timer = undefined
-      void boot()
-    }, options.retryMs)
-    timer.unref?.()
-  }
-
-  const reportFailure = (reason) => {
-    if (reason !== lastFailure) {
-      lastFailure = reason
-      logger.warn(`tailscale-serve: ${reason}`)
-    }
-    status.failed(reason, disposed ? null : Date.now() + options.retryMs)
-    scheduleRetry()
-  }
 
   const sendJson = (res, code, body) => {
     if (res.headersSent) {
@@ -167,9 +161,9 @@ export function apply(ctx, config) {
     ctx.webServer.register({
       kind: 'exact',
       path: STATUS_PATH,
-      handler: (req, res) => {
-        if (req.method !== 'GET' && req.method !== 'HEAD') {
-          res.writeHead(405, { allow: 'GET, HEAD' })
+      handler: async (req, res) => {
+        if (req.method !== 'POST' && req.method !== 'GET' && req.method !== 'HEAD') {
+          res.writeHead(405, { allow: 'GET, HEAD, POST' })
           res.end()
           return
         }
@@ -197,10 +191,111 @@ export function apply(ctx, config) {
           })
           return
         }
-        sendJson(res, 200, status.snapshot())
+        const snapshot = () => ({ ...status.snapshot(), enabled, changing })
+        if (req.method !== 'POST') return sendJson(res, 200, snapshot())
+        const action = req.headers['x-tailscale-serve-action']
+        if (!['start', 'stop', 'restart', 'port'].includes(action)) {
+          return sendJson(res, 400, { error: 'invalid action' })
+        }
+        if (changing || disposed) return sendJson(res, 409, { error: 'busy' })
+        if (action === 'restart' && !enabled) return sendJson(res, 409, { error: 'disabled' })
+        if ((action === 'start' && enabled) || (action === 'stop' && !enabled)) {
+          return sendJson(res, 200, snapshot())
+        }
+        const nextEnabled = action === 'port' ? enabled : action !== 'stop'
+        let nextPort = httpsPort
+        if (action === 'port') {
+          const raw = req.headers['x-tailscale-serve-port']
+          nextPort = Number(raw)
+          if (!/^[0-9]{1,5}$/.test(raw) || !validPort(nextPort)) {
+            return sendJson(res, 400, { error: 'invalid port' })
+          }
+          if (nextPort === options.httpsPort) return sendJson(res, 200, snapshot())
+        }
+
+        changing = true
+        try {
+          const current = status.snapshot()
+          if (action === 'port' && current.serve) {
+            const result = await readServeStatus(options.tailscaleBin)
+            if (!result.ok) throw new Error(result.error)
+            if (findServeConflict(result.value, current.tailscale.dnsName, nextPort)) {
+              changing = false
+              return sendJson(res, 409, { error: 'port in use' })
+            }
+          }
+          if (disposed) throw new Error('plugin unloaded')
+          if (action !== 'restart') store.save({ enabled: nextEnabled, httpsPort: nextPort })
+        } catch (error) {
+          changing = false
+          logger.warn(`tailscale-serve: cannot apply preference: ${messageOf(error)}`)
+          return sendJson(res, 500, { error: 'cannot apply preference' })
+        }
+        enabled = nextEnabled
+        httpsPort = nextPort
+        if (httpsPort !== undefined) options.httpsPort = httpsPort
+        if (!enabled && action === 'port') {
+          changing = false
+          return sendJson(res, 200, snapshot())
+        }
+        status.transition(enabled ? 'starting' : 'stopping')
+        // A remote caller may be using the very bridge about to close.
+        setTimeout(() => void change(action), 150)
+        sendJson(res, 202, snapshot())
       },
     }),
   )
+
+  ctx.effect(() => () => {
+    disposed = true
+    return run?.stop()
+  })
+
+  if (enabled) start()
+  else status.stop()
+}
+
+// Each run owns its resources. Late callbacks from a stopped run cannot
+// schedule retries or overwrite the status of its replacement.
+function startRun({ options, status, authConnection, origin, logger }) {
+  const controller = new AbortController()
+  let pendingServe
+  const minter = createMinter({ connection: authConnection, origin, logger })
+  let proxy
+  let serve
+  let serveStartedAt = 0
+  let timer
+  let booting = false
+  let disposed = false
+  let publicOrigin = ''
+  let lastFailure = ''
+
+  const stopTimer = () => {
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      timer = undefined
+    }
+  }
+
+  const scheduleRetry = () => {
+    if (disposed || timer !== undefined) return
+    status.retrying(Date.now() + options.retryMs)
+    timer = setTimeout(() => {
+      timer = undefined
+      void boot()
+    }, options.retryMs)
+    timer.unref?.()
+  }
+
+  const reportFailure = (reason) => {
+    if (disposed) return
+    if (reason !== lastFailure) {
+      lastFailure = reason
+      logger.warn(`tailscale-serve: ${reason}`)
+    }
+    status.failed(reason, disposed ? null : Date.now() + options.retryMs)
+    scheduleRetry()
+  }
 
   async function boot() {
     if (disposed || booting) return
@@ -208,6 +303,7 @@ export function apply(ctx, config) {
     try {
       if (minter.value === '') {
         await minter.ensure()
+        if (disposed) return
         status.cookieReady(minter.value !== '')
       }
 
@@ -243,11 +339,13 @@ export function apply(ctx, config) {
           reportFailure(conflict)
           return
         }
-        const started = await startServe({
+        pendingServe = startServe({
+          signal: controller.signal,
           bin: options.tailscaleBin,
           httpsPort: options.httpsPort,
           proxyPort: proxy.port,
         })
+        const started = await pendingServe
         if (disposed) {
           await started.stop()
           return
@@ -257,6 +355,7 @@ export function apply(ctx, config) {
         started.child.once('exit', (code, signal) => {
           if (serve !== started) return
           serve = undefined
+          pendingServe = undefined
           if (disposed) return
           const detail = started.output().trim()
           reportFailure(
@@ -292,20 +391,20 @@ export function apply(ctx, config) {
     disposed = true
     stopTimer()
     minter.stop()
-    status.stop()
+    controller.abort()
     process.removeListener('exit', onProcessExit)
-    const pendingServe = serve
     serve = undefined
-    if (pendingServe !== undefined) await pendingServe.stop().catch(() => {})
-    const pendingProxy = proxy
-    proxy = undefined
-    if (pendingProxy !== undefined) await pendingProxy.close().catch(() => {})
-    logger.info('tailscale-serve: stopped; its foreground serve mapping is gone')
+    const child = await pendingServe?.catch(() => undefined)
+    await Promise.all([child?.stop(), proxy?.close()])
   }
 
-  ctx.effect(() => () => {
-    void shutdown()
-  })
-
   void boot()
+  return {
+    stop: shutdown,
+    retry() {
+      if (serve || disposed) return
+      stopTimer()
+      void boot()
+    },
+  }
 }

@@ -1,7 +1,7 @@
 /**
  * Client half of dsh-tailscale-serve: the Settings → "Tailscale Serve" page.
  *
- * The page is read-only. It polls the host half's JSON route
+ * The page controls Serve and polls the host half's JSON route
  * (`/api/tailscale-serve/status`) through the normal DSH authentication, so the
  * tailnet bridge mints the same cookie the rest of the UI uses and the page
  * works both on loopback and through the public tailnet origin.
@@ -14,7 +14,7 @@ window.__ModuleLoader__.load({
   id: 'dsh-tailscale-serve',
   factory: (require) => {
     const React = require('react')
-    const { createElement: h, useCallback, useEffect, useState } = React
+    const { createElement: h, useCallback, useEffect, useRef, useState } = React
 
     /** Dictionary namespace owned by this plugin. */
     const NS = 'dsh-tailscale-serve'
@@ -35,6 +35,19 @@ window.__ModuleLoader__.load({
         phase_starting: 'Starting',
         phase_error: 'Needs attention',
         phase_stopped: 'Stopped',
+        phase_stopping: 'Stopping',
+        start: 'Start',
+        portHint: 'Default 443. Enter a whole number from 1 to 65535.',
+        savePort: 'Save port',
+        saved: 'Port saved',
+        occupied: 'Port already in use. The current mapping is unchanged.',
+        confirmPort: 'Changing the port restarts Serve. Reconnect at the new address',
+        stop: 'Turn off',
+        restart: 'Restart',
+        confirmStop: 'Turning off Serve disconnects remote sessions. To turn it back on, open DSH locally. Continue?',
+        confirmRestart: 'Restarting briefly disconnects remote sessions. Continue?',
+        preference: 'DSH remembers this setting. Turning off Serve leaves Tailscale running.',
+        actionFailed: 'Could not change Serve',
         publicUrl: 'Public URL',
         localOrigin: 'Local DSH origin',
         bridge: 'Loopback bridge',
@@ -50,7 +63,7 @@ window.__ModuleLoader__.load({
         serve: 'Serve mapping',
         httpsPort: 'HTTPS port',
         pid: 'Process ID',
-        uptime: 'Uptime',
+        uptime: 'Plugin uptime',
         error: 'Last error',
         retryAt: 'Next retry',
         version: 'Plugin version',
@@ -71,7 +84,20 @@ window.__ModuleLoader__.load({
         phase_starting: '启动中',
         phase_error: '需要处理',
         phase_stopped: '已停止',
-        publicUrl: '公网地址',
+        phase_stopping: '正在关闭',
+        start: '开启',
+        portHint: '默认 443，可填写 1 到 65535 之间的整数。',
+        savePort: '保存端口',
+        saved: '端口已保存',
+        occupied: '端口已被占用，原映射保持不变。',
+        confirmPort: '修改端口会重启 Serve。远程连接将断开，请使用新地址重新访问',
+        stop: '关闭',
+        restart: '重启',
+        confirmStop: '关闭后，当前通过 Tailscale Serve 访问的设备将断开连接。需在本机 DSH 设置中重新开启。确定关闭吗？',
+        confirmRestart: '重启会短暂断开通过 Tailscale Serve 建立的连接。确定重启吗？',
+        preference: 'DSH 会记住开关状态。关闭 Serve 不会退出 Tailscale。',
+        actionFailed: '操作失败',
+        publicUrl: '访问地址',
         localOrigin: '本地 DSH 地址',
         bridge: '回环桥接',
         bridgePort: '桥接端口',
@@ -86,7 +112,7 @@ window.__ModuleLoader__.load({
         serve: 'Serve 映射',
         httpsPort: 'HTTPS 端口',
         pid: '进程号',
-        uptime: '运行时长',
+        uptime: '插件运行时长',
         error: '最近一次错误',
         retryAt: '下次重试',
         version: '插件版本',
@@ -142,7 +168,7 @@ window.__ModuleLoader__.load({
 
     function phaseTone(phase) {
       if (phase === 'ready') return 'success'
-      if (phase === 'starting') return 'warn'
+      if (phase === 'starting' || phase === 'stopping') return 'warn'
       if (phase === 'error') return 'error'
       return 'idle'
     }
@@ -151,6 +177,7 @@ window.__ModuleLoader__.load({
       if (phase === 'ready') return 'phase_ready'
       if (phase === 'starting') return 'phase_starting'
       if (phase === 'error') return 'phase_error'
+      if (phase === 'stopping') return 'phase_stopping'
       return 'phase_stopped'
     }
 
@@ -222,19 +249,47 @@ window.__ModuleLoader__.load({
     function useStatus() {
       const [state, setState] = useState({ snapshot: null, error: null, loading: true })
 
-      const load = useCallback(async () => {
+      const [pending, setPending] = useState(false)
+      const [actionError, setActionError] = useState(null)
+      const writing = useRef(false)
+      const requestId = useRef(0)
+      const load = useCallback(async (action, port) => {
+        if (writing.current) return
+        if (action) {
+          if (['restart', 'stop'].includes(action) && !window.confirm(t(action === 'stop' ? 'confirmStop' : 'confirmRestart'))) return
+          writing.current = true
+          setPending(true)
+          setActionError(null)
+        }
+        const id = ++requestId.current
         try {
           const response = await fetch(API, {
             cache: 'no-store',
             credentials: 'same-origin',
-            headers: { accept: 'application/json' },
+            method: action ? 'POST' : 'GET',
+            headers: action ? {
+              'x-tailscale-serve-action': action,
+              ...(port ? { 'x-tailscale-serve-port': String(port) } : {}),
+            } : {},
           })
+          if (response.status === 409 && (await response.json()).error === 'port in use') {
+            throw new Error(t('occupied'))
+          }
           if (!response.ok) throw new Error(`HTTP ${String(response.status)}`)
           const snapshot = await response.json()
+          if (id !== requestId.current) return
           setState({ snapshot, error: null, loading: false })
+          return snapshot
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error)
+          if (id !== requestId.current) return
+          if (action) return setActionError(message)
           setState((previous) => ({ snapshot: previous.snapshot, error: message, loading: false }))
+        } finally {
+          if (action) {
+            writing.current = false
+            setPending(false)
+          }
         }
       }, [])
 
@@ -251,7 +306,55 @@ window.__ModuleLoader__.load({
         }
       }, [load])
 
-      return { ...state, reload: load }
+      return { ...state, pending, actionError, reload: load }
+    }
+
+    function PortForm({ config, serve, busy, reload }) {
+      const [draft, setDraft] = useState(null)
+      const [saved, setSaved] = useState(false)
+      const text = draft ?? String(config.httpsPort)
+      const port = Number(text)
+      const valid = /^[0-9]{1,5}$/.test(text) && port >= 1 && port <= 65535
+      const disabled = busy || !valid || port === config.httpsPort
+      const save = async (event) => {
+        event.preventDefault()
+        if (disabled) return
+        if (serve) {
+          const target = new URL(serve.publicOrigin)
+          target.port = String(port)
+          if (!window.confirm(t('confirmPort') + '\n' + target.origin)) return
+        }
+        if (await reload('port', port)) {
+          setDraft(null)
+          setSaved(true)
+        }
+      }
+      const field = {
+        padding: '6px 10px', borderRadius: 8, color: 'inherit',
+        background: 'var(--dsw-alias-bg-layer-2)', border: '1px solid var(--dsw-alias-border-l2)',
+      }
+      return h('form', {
+        onSubmit: save,
+        style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, fontSize: 13 },
+      },
+        h('label', { style: { display: 'flex', alignItems: 'center', gap: 10 } },
+          t('httpsPort'),
+          h('input', {
+            type: 'number', min: 1, max: 65535, step: 1, required: true,
+            value: text, disabled: busy, 'aria-invalid': !valid,
+            onChange: (event) => {
+              setDraft(event.target.value)
+              setSaved(false)
+            },
+            style: { ...field, width: 90 },
+          }),
+        ),
+        h('button', {
+          type: 'submit', disabled,
+          style: { ...field, opacity: disabled ? 0.5 : 1, cursor: disabled ? 'default' : 'pointer' },
+        }, t('savePort')),
+        h('span', { role: 'status', style: labelStyle }, t(saved ? 'saved' : 'portHint')),
+      )
     }
 
     function TailscaleServeSection() {
@@ -264,7 +367,7 @@ window.__ModuleLoader__.load({
         return typeof off === 'function' ? off : undefined
       }, [])
 
-      const { snapshot, error, loading, reload } = useStatus()
+      const { snapshot, error, loading, pending, actionError, reload } = useStatus()
 
       const phase = snapshot?.phase ?? (error === null ? 'starting' : 'error')
       const serve = snapshot?.serve ?? null
@@ -287,29 +390,40 @@ window.__ModuleLoader__.load({
           ),
           h('div', { style: { color: 'var(--dsw-alias-label-secondary)', fontSize: 13, lineHeight: '20px' } }, t('subtitle')),
         ),
-        h(
-          'button',
-          {
-            type: 'button',
-            onClick: () => {
-              void reload()
-            },
-            style: {
-              padding: '4px 12px',
-              borderRadius: 8,
-              border: '1px solid var(--dsw-alias-border-l2)',
-              background: 'var(--dsw-alias-bg-layer-2)',
-              color: 'var(--dsw-alias-label-primary)',
-              fontSize: 12,
-              cursor: 'pointer',
-              whiteSpace: 'nowrap',
-            },
-          },
-          t('refresh'),
-        ),
       )
 
-      const body = []
+      const busy = pending || snapshot?.changing
+      const actions = snapshot?.enabled === true ? ['stop', 'restart'] : snapshot?.enabled === false ? ['start'] : []
+      const body = [
+        h('div', { key: 'controls', style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
+          ...[...actions, 'refresh'].map((action) => {
+            const disabled = pending || (action !== 'refresh' && busy)
+            return h('button', {
+              key: action,
+              type: 'button',
+              disabled,
+              onClick: () => void reload(action === 'refresh' ? undefined : action),
+              style: {
+                padding: '6px 14px',
+                borderRadius: 8,
+                border: '1px solid var(--dsw-alias-border-l2)',
+                background: 'var(--dsw-alias-bg-layer-2)',
+                color: action === 'stop' ? 'var(--dsw-alias-state-error-primary)' : 'var(--dsw-alias-label-primary)',
+                fontSize: 13,
+                cursor: disabled ? 'default' : 'pointer',
+                opacity: disabled ? 0.55 : 1,
+              },
+            }, t(action))
+          }),
+        ),
+        h('div', { key: 'preference', style: labelStyle }, t('preference')),
+      ]
+      if (config && typeof snapshot.enabled === 'boolean') {
+        body.push(h(PortForm, { key: 'port', config, serve, busy, reload }))
+      }
+      if (actionError) {
+        body.push(h('div', { key: 'action-error', role: 'alert' }, t('actionFailed') + ': ' + actionError))
+      }
       if (error !== null) {
         body.push(
           h(
