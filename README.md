@@ -42,6 +42,8 @@ DSH 的 API/WebSocket 校验 Host/Origin 并绑定 `dsh-auth-*` 会话 cookie。
 
 ## 安装 / 卸载
 
+可通过 [npm](https://www.npmjs.com/package/dsh-tailscale-serve) 获取 `dsh-tailscale-serve`，或克隆源码后从本地目录安装。
+
 ```bash
 git clone https://github.com/iceleaf916/dsh-tailscale-serve.git
 ```
@@ -102,3 +104,18 @@ curl --resolve <name>.ts.net:443:<tailscale-ip> https://<name>.ts.net/
   （`pgrep -af 'tailscale serve'`）再启用，或手动 `tailscale serve reset`。
 - 某些插件会在页面里注入指向 `127.0.0.1` 的绝对地址（例如 billion-context 的
   `__BILI__`），远程浏览器无法访问那个 loopback 端口；这与本插件无关。
+
+## 发布到 npm（维护者）
+
+推送到 `main` 或提交 PR 时，GitHub Actions 会在 Node.js 20 和 24 上运行测试并加载打包后的入口。
+发布正式版时，在最新的 `main` 上执行以下命令。兼容性修复用 `patch`，新增功能用 `minor`。
+
+```bash
+npm test
+npm version patch
+git push --atomic origin main --follow-tags
+```
+
+只有推送与 `package.json` 版本一致的 `vX.Y.Z` 标签且检查通过后，
+[发布工作流](https://github.com/iceleaf916/dsh-tailscale-serve/actions/workflows/publish.yml)
+才会通过 npm Trusted Publishing（OIDC）公开发布并生成来源证明。无需配置 npm 令牌。

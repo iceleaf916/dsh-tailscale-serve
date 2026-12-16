@@ -47,7 +47,10 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/iceleaf916/dsh-tailscale-serve.git"
+    "url": "git+https://github.com/iceleaf916/dsh-tailscale-serve.git"
   },
-  "homepage": "https://github.com/iceleaf916/dsh-tailscale-serve"
+  "homepage": "https://github.com/iceleaf916/dsh-tailscale-serve",
+  "scripts": {
+    "test": "node --check client.js && node --test"
+  }
 }
